@@ -1,21 +1,35 @@
 name: build-srs
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-srs.yml']
   schedule: [{cron: "0 20 * * *"}]
   workflow_dispatch:
 permissions: {contents: write}
+concurrency:
+  group: build-srs-main
+  cancel-in-progress: false
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: install sing-box
+      - name: Install verified sing-box
+        shell: bash
         run: |
-          V=$(curl -sIL -o /dev/null -w '%{url_effective}' \
-              https://github.com/SagerNet/sing-box/releases/latest | sed 's#.*/v##')
-          curl -sL "https://github.com/SagerNet/sing-box/releases/download/v$V/sing-box-$V-linux-amd64.tar.gz" \
-            | tar xz --strip-components=1 -C /usr/local/bin sing-box-$V-linux-amd64/sing-box
+          set -euo pipefail
+          V=1.14.10
+          N="sing-box-$V-linux-amd64"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --max-time 120 "https://github.com/SagerNet/sing-box/releases/download/v$V/$N.tar.gz" -o sb.tar.gz
+          echo '735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef  sb.tar.gz' | sha256sum -c -
+          tar -xzf sb.tar.gz "$N/sing-box"
+          echo "$RUNNER_TEMP/$N" >> "$GITHUB_PATH"
       - name: fetch + compile
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p srs && cd srs
           B=https://raw.githubusercontent.com/SukkaLab/ruleset.skk.moe/master/sing-box
           for p in non_ip/lan non_ip/apple_cn non_ip/reject-drop non_ip/reject-no-drop \
@@ -24,14 +38,101 @@ jobs:
                    domainset/speedtest domainset/cdn domainset/download \
                    ip/reject ip/telegram ip/stream ip/lan ip/domestic; do
             n=${p/\//-}
-            curl -sfL -o "$n.json" "$B/$p.json" || exit 1
+            curl -sfL --retry 3 --max-time 45 -o "$n.json" "$B/$p.json" || exit 1
             sing-box rule-set compile "$n.json" -o "$n.srs"
             rm "$n.json"
           done
-      - name: commit
+      - name: Build two additional iOS sets and verify coverage
+        id: merge
+        continue-on-error: true
+        shell: bash
         run: |
+          set -euo pipefail
+          # Sources: https://github.com/SukkaLab/ruleset.skk.moe (Sukka, AGPL-3.0)
+          # https://github.com/SagerNet/sing-geosite/tree/rule-set (see upstream notices)
+          curl -fsSL --retry 3 --max-time 45 https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs -o geosite-cn.srs
+          python3 - <<'PYTHON'
+          """只合并同一优先级的纯域名规则。遇到新字段或逻辑规则时停止，避免改变分流。"""
+          import json
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          groups = {
+              "ios-cn": ["non_ip-domestic", "geosite-cn"],
+              "ios-proxy": ["non_ip-telegram", "non_ip-global", "non_ip-cdn", "domainset-download"],
+          }
+          fields = ("domain", "domain_suffix", "domain_keyword", "domain_regex")
+
+          def read_srs(path, tmp):
+              dest = tmp / (path.stem + ".json")
+              subprocess.run(["sing-box", "rule-set", "decompile", str(path), "-o", str(dest)], check=True)
+              rules = json.loads(dest.read_text())["rules"]
+              if len(rules) != 1 or not rules[0] or set(rules[0]) - set(fields):
+                  raise ValueError(f"{path}: upstream structure changed; review required")
+              result = set()
+              for key, items in rules[0].items():
+                  if isinstance(items, str):
+                      items = [items]
+                  if not isinstance(items, list) or not items or not all(isinstance(v, str) and v for v in items):
+                      raise ValueError(f"{path}: invalid {key}")
+                  result.update((key, v) for v in items)
+              return result
+
+          def covered_by(rules):
+              suffixes = {v for k, v in rules if k == "domain_suffix"}
+              keywords = {v for k, v in rules if k == "domain_keyword"}
+              def covered(item, pruning=False):
+                  key, value = item
+                  if not pruning and item in rules:
+                      return True
+                  if key not in ("domain", "domain_suffix"):
+                      return False
+                  if any(w in value for w in keywords):
+                      return True
+                  # 前导点仅匹配子域名。保留这些规则，避免扩大根域名匹配范围。
+                  if value.startswith("."):
+                      return False
+                  parts = value.split(".")
+                  start = 1 if pruning and key == "domain_suffix" else 0
+                  return any(".".join(parts[i:]) in suffixes for i in range(start, len(parts)))
+              return covered
+
+          with tempfile.TemporaryDirectory() as tmpdir:
+              tmp = Path(tmpdir)
+              for tag, names in groups.items():
+                  paths = [Path("geosite-cn.srs") if name == "geosite-cn" else Path("srs", name + ".srs") for name in names]
+                  inputs = [read_srs(path, tmp) for path in paths]
+                  original = set.union(*inputs)
+                  redundant = covered_by(original)
+                  kept = {item for item in original if not redundant(item, pruning=True)}
+                  rule = {k: sorted(v for key, v in kept if key == k) for k in fields}
+                  source = tmp / (tag + ".source.json")
+                  source.write_text(json.dumps({"version": 2, "rules": [{k: vs for k, vs in rule.items() if vs}]}))
+                  out = tmp / (tag + ".srs")
+                  subprocess.run(["sing-box", "rule-set", "compile", str(source), "-o", str(out)], check=True)
+                  actual = read_srs(out, tmp)
+                  if actual != kept or not actual <= original or not all(map(covered_by(actual), original)):
+                      raise ValueError(f"{tag}: coverage verification failed")
+                  print(tag, sum(map(len, inputs)), "->", len(actual), "entries;", out.stat().st_size, "bytes")
+              for tag in groups:
+                  (Path("srs") / (tag + ".srs")).write_bytes((tmp / (tag + ".srs")).read_bytes())
+          PYTHON
+      - name: Publish originals and verified additions
+        shell: bash
+        env:
+          MERGE_RESULT: ${{ steps.merge.outcome }}
+        run: |
+          set -euo pipefail
           git config user.name github-actions
           git config user.email actions@github.com
-          git add srs
-          git diff --cached --quiet || git commit -m "srs $(date -u +%F)"
-          git push
+          git add -- srs/*.srs
+          if [[ "$MERGE_RESULT" != "success" ]]; then
+            git reset -q HEAD -- srs/ios-cn.srs srs/ios-proxy.srs
+            echo "::warning::Keeping previous iOS sets. Original files still update."
+          fi
+          if ! git diff --cached --quiet; then
+            git commit -m "srs $(date -u +%F)"
+            git push
+          fi
+          [[ "$MERGE_RESULT" == "success" ]] || exit 1
